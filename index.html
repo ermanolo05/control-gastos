@@ -245,6 +245,20 @@ ul.items li:first-child { border-top: none; }
         <input id="importFile" type="file" accept="application/json,.json" hidden>
       </div>
     </section>
+    <section class="panel">
+      <h2>Sincronización entre dispositivos</h2>
+      <p class="hint" style="margin:0 0 12px">Guarda tus datos en un repositorio privado de tu GitHub para ver lo mismo en el móvil y en el ordenador.</p>
+      <div style="display:grid;gap:10px">
+        <div><label class="l" for="syncRepo">Repositorio (usuario/nombre)</label><input id="syncRepo" type="text" placeholder="usuario/control-gastos-datos" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+        <div><label class="l" for="syncToken">Token de acceso</label><input id="syncToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <button class="primary" type="button" id="syncOn">Activar sincronización</button>
+          <button class="secondary" type="button" id="syncNowBtn">Sincronizar ahora</button>
+          <button class="secondary" type="button" id="syncOff">Desactivar</button>
+        </div>
+      </div>
+      <div class="note" id="syncStatus" style="margin-top:10px"></div>
+    </section>
   </div>
 
   <div class="note" id="status"></div>
@@ -393,6 +407,7 @@ ul.items li:first-child { border-top: none; }
         })
         .finally(() => { pending--; });
     } else if (!lsSet(localKey(k), JSON.stringify(payload))) toast("Este navegador no permite guardar datos.");
+    else scheduleSync();
   }
 
   /* ---------- cálculos ---------- */
@@ -622,12 +637,103 @@ ul.items li:first-child { border-top: none; }
     f.text().then(t => {
       const o = JSON.parse(t);
       let n = 0;
-      Object.keys(o).forEach(k => { if (k.startsWith("gastos2-m-")) { lsSet(k, JSON.stringify(o[k])); n++; } });
+      Object.keys(o).forEach(k => { if (k.startsWith("gastos2-m-")) { o[k].updated = Date.now(); lsSet(k, JSON.stringify(o[k])); n++; } });
       toast(n ? "Importados " + n + (n === 1 ? " mes." : " meses.") : "El archivo no contiene datos.");
-      if (n) subscribe();
+      if (n) { subscribe(); scheduleSync(); }
     }).catch(() => toast("No se pudo leer el archivo."));
     e.target.value = "";
   });
+
+  /* ---------- sincronización con GitHub ---------- */
+  const SYNC_KEY = "gastos2-sync";
+  const syncCfg = () => { try { const c = JSON.parse(lsGet(SYNC_KEY)); return c && c.repo && c.token ? c : null; } catch (e) { return null; } };
+  const b64e = t => btoa(unescape(encodeURIComponent(t)));
+  const b64d = t => decodeURIComponent(escape(atob(t.replace(/\s/g, ""))));
+  let syncTimer = null, syncBusy = false, syncAgain = false;
+  function setSync(t, bad) { const el = $("syncStatus"); el.textContent = t; el.style.color = bad ? "var(--bad)" : ""; }
+  function renderSync() {
+    const c = syncCfg();
+    $("syncRepo").value = c ? c.repo : $("syncRepo").value;
+    $("syncToken").placeholder = c ? "Guardado en este dispositivo" : "";
+    $("syncOn").textContent = c ? "Guardar cambios" : "Activar sincronización";
+    $("syncNowBtn").hidden = !c; $("syncOff").hidden = !c;
+  }
+  function ghFetch(c, method, body) {
+    return fetch("https://api.github.com/repos/" + c.repo + "/contents/datos.json", {
+      method, cache: "no-store", body: body ? JSON.stringify(body) : undefined,
+      headers: { Authorization: "Bearer " + c.token, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" }
+    });
+  }
+  function localAll() {
+    const o = {};
+    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith("gastos2-m-")) o[k] = JSON.parse(localStorage.getItem(k)); } } catch (e) {}
+    return o;
+  }
+  function mergeRemote(remote) {
+    let cur = false;
+    Object.keys(remote).forEach(k => {
+      if (!k.startsWith("gastos2-m-")) return;
+      let loc = null; try { loc = JSON.parse(lsGet(k)); } catch (e) {}
+      if (!loc || (remote[k].updated || 0) > (loc.updated || 0)) { lsSet(k, JSON.stringify(remote[k])); if (k === localKey(monthKey)) cur = true; }
+    });
+    return cur;
+  }
+  async function pullRemote(c) {
+    const r = await ghFetch(c, "GET");
+    if (r.status === 404) return { sha: null, data: {} };
+    if (!r.ok) { const e = new Error("http"); e.status = r.status; throw e; }
+    const j = await r.json();
+    return { sha: j.sha, data: JSON.parse(b64d(j.content)) };
+  }
+  const stamp = o => JSON.stringify(Object.keys(o).sort().map(k => [k, o[k].updated || 0]));
+  const hhmm = () => new Date().toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
+  async function syncNow() {
+    const c = syncCfg();
+    if (!c) return;
+    if (syncBusy) { syncAgain = true; return; }
+    syncBusy = true; setSync("Sincronizando…");
+    try {
+      for (let n = 0; n < 3; n++) {
+        const { sha, data: remote } = await pullRemote(c);
+        const changedCur = mergeRemote(remote);
+        const all = localAll();
+        if (changedCur) subscribe();
+        if (stamp(all) === stamp(remote)) { setSync("Sincronizado a las " + hhmm() + "."); break; }
+        const body = { message: "Sincronización", content: b64e(JSON.stringify(all)) };
+        if (sha) body.sha = sha;
+        const r = await ghFetch(c, "PUT", body);
+        if (r.ok) { setSync("Sincronizado a las " + hhmm() + "."); break; }
+        if ((r.status === 409 || r.status === 422) && n < 2) continue;
+        const e = new Error("http"); e.status = r.status; throw e;
+      }
+    } catch (e) {
+      const st = e && e.status;
+      setSync(st === 401 || st === 403 ? "El token no es válido o no tiene permiso de escritura en ese repositorio." :
+              st === 404 ? "No se encuentra el repositorio, o el token no tiene acceso a él." :
+              "No se pudo sincronizar. Se reintentará más tarde.", true);
+    }
+    syncBusy = false;
+    if (syncAgain) { syncAgain = false; scheduleSync(); }
+  }
+  function scheduleSync() { if (!syncCfg()) return; clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 1500); }
+
+  $("syncOn").addEventListener("click", () => {
+    const repo = $("syncRepo").value.trim().replace(/^https?:\/\/github\.com\//, "").replace(/\/$/, "");
+    const old = syncCfg();
+    const token = $("syncToken").value.trim() || (old ? old.token : "");
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { setSync("Escribe el repositorio con el formato usuario/nombre.", true); return; }
+    if (!token) { setSync("Pega el token de acceso.", true); return; }
+    lsSet(SYNC_KEY, JSON.stringify({ repo, token }));
+    $("syncToken").value = "";
+    renderSync(); syncNow();
+  });
+  $("syncNowBtn").addEventListener("click", syncNow);
+  $("syncOff").addEventListener("click", () => {
+    try { localStorage.removeItem(SYNC_KEY); } catch (e) {}
+    $("syncRepo").value = ""; renderSync();
+    setSync("Sincronización desactivada. Tus datos siguen en este dispositivo.");
+  });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && syncCfg()) syncNow(); });
 
   /* ---------- arranque ---------- */
   renderAll();
@@ -640,7 +746,9 @@ ul.items li:first-child { border-top: none; }
       }
     } catch (e) { /* sin base de datos: se usa el navegador */ }
     subscribe();
-    if (mode === "local") setStatus("Tus datos se guardan en este dispositivo. Usa la copia de seguridad para llevarlos a otro.");
+    if (mode === "local" && !syncCfg()) setStatus("Tus datos se guardan en este dispositivo. Activa la sincronización en «Plan del mes» para verlos en otros.");
+    renderSync();
+    if (syncCfg()) syncNow();
   })();
 })();
 </script>
